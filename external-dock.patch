@@ -1,0 +1,398 @@
+diff --git a/crates/rf-app/src/dock/band_backdrop.rs b/crates/rf-app/src/dock/band_backdrop.rs
+index c6506ac..96c0db5 100644
+--- a/crates/rf-app/src/dock/band_backdrop.rs
++++ b/crates/rf-app/src/dock/band_backdrop.rs
+@@ -315,7 +315,7 @@ pub(super) fn on_settings(cx: &mut App) {
+     let want_on = cx
+         .try_global::<crate::settings::Settings>()
+         .is_some_and(|s| {
+-            !s.desktop_only
++            !s.desktop_only && !super::external::hidden()
+                 && ((!s.dock_unified && s.dock_maximized_backdrop.is_on())
+                     || (s.dock_unified && !s.dock_opaque && !s.dock_performance && crate::settings::glass_available()))
+         });
+diff --git a/crates/rf-app/src/dock/external.rs b/crates/rf-app/src/dock/external.rs
+new file mode 100644
+index 0000000..48fe8a2
+--- /dev/null
++++ b/crates/rf-app/src/dock/external.rs
+@@ -0,0 +1,137 @@
++//! Another taskbar asks the Dock to stay hidden (added for Smooth Ronzel Edition; not part of official RustyFiles).
++//!
++//! The request arrives on the Dock's own pipe: `external-dock:<pid>[,<top|bottom>,<px>]`, or `external-dock:off`.
++//! While it holds, no island is shown and the Dock reserves nothing. With no Explorer, `<px>` device pixels are left free on
++//! that edge of each monitor for the other bar. It ends when process `<pid>` ends, however it ends. Pid 0 holds until `off`.
++//! Nothing is written to disk, so restarting RustyFiles always brings the Dock back.
++
++use std::sync::Mutex;
++
++use rf_win::dock::layout::DockEdge;
++
++pub const PREFIX: &str = "external-dock:";
++
++/// Named objects another program looks for. The first exists while a Dock that understands the request runs, the second while
++/// it is hidden on request. Official RustyFiles has neither, so a caller never mistakes it for this build.
++pub const SUPPORT_NAME: &str = "Local\\rustyfiles-external-dock-v1";
++pub const HIDDEN_NAME: &str = "Local\\rustyfiles-external-dock-hidden-v1";
++
++#[cfg(windows)]
++fn create_named(name: &str) -> Option<isize> {
++    use windows::core::HSTRING;
++    use windows::Win32::System::Threading::CreateMutexW;
++    // SAFETY: a plain named object; the name outlives the call
++    unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.ok().map(|h| h.0 as isize)
++}
++
++/// Says this Dock takes the request. The handle is kept until the process ends.
++pub fn announce() {
++    #[cfg(windows)]
++    let _ = create_named(SUPPORT_NAME);
++}
++
++fn mark_hidden(on: bool) {
++    #[cfg(windows)]
++    {
++        static MARK: Mutex<Option<isize>> = Mutex::new(None);
++        let mut held = MARK.lock().unwrap_or_else(|p| p.into_inner());
++        if on && held.is_none() {
++            *held = create_named(HIDDEN_NAME);
++        } else if !on && let Some(h) = held.take() {
++            // SAFETY: a handle `create_named` returned, closed once
++            let _ = unsafe { windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(h as *mut _)) };
++        }
++    }
++    #[cfg(not(windows))]
++    let _ = on;
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Request {
++    pub pid: u32,
++    pub edge: DockEdge,
++    pub px: i32,
++}
++
++static CURRENT: Mutex<Option<Request>> = Mutex::new(None);
++
++pub fn current() -> Option<Request> {
++    *CURRENT.lock().unwrap_or_else(|p| p.into_inner())
++}
++
++pub fn hidden() -> bool {
++    current().is_some()
++}
++
++/// `None`: not one of ours, or malformed (then nothing changes). `Some(None)`: give the Dock back.
++pub fn parse(line: &str) -> Option<Option<Request>> {
++    let rest = line.trim().strip_prefix(PREFIX)?;
++    if rest == "off" {
++        return Some(None);
++    }
++    let mut parts = rest.split(',');
++    let pid = parts.next()?.parse().ok()?;
++    let (edge, px) = match (parts.next(), parts.next()) {
++        (None, None) => (DockEdge::Bottom, 0),
++        (Some(edge), Some(px)) => {
++            let edge = match edge {
++                "top" => DockEdge::Top,
++                "bottom" => DockEdge::Bottom,
++                _ => return None,
++            };
++            // (a bar, not the screen: a wrong number must not leave windows with no room)
++            (edge, px.parse().ok().filter(|p| (0..=400).contains(p))?)
++        }
++        _ => return None,
++    };
++    parts.next().is_none().then_some(Some(Request { pid, edge, px }))
++}
++
++/// Takes the request. True: it differs from the one in force.
++pub fn set(want: Option<Request>) -> bool {
++    let old = std::mem::replace(&mut *CURRENT.lock().unwrap_or_else(|p| p.into_inner()), want);
++    mark_hidden(want.is_some());
++    if old == want {
++        return false;
++    }
++    if let Some(r) = want
++        && r.pid != 0
++        && old.map(|o| o.pid) != Some(r.pid)
++    {
++        watch(r.pid);
++    }
++    true
++}
++
++/// The line the watcher of `pid` sends when that process has ended.
++pub fn gone(line: &str) -> Option<u32> {
++    line.trim().strip_prefix("external-dock-gone:")?.parse().ok()
++}
++
++fn watch(pid: u32) {
++    let spawned = std::thread::Builder::new().name("rf-external-dock".into()).spawn(move || {
++        // (false: it cannot be opened, so it cannot be watched: the Dock is given back at once rather than left hidden)
++        let _ = rf_win::single_instance::wait_for_process(pid);
++        let _ = rf_win::single_instance::send_to(super::control::APP, &format!("external-dock-gone:{pid}"));
++    });
++    if let Err(e) = spawned {
++        log::warn!("external dock: no watcher thread: {e}");
++        set(None);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn requests_are_read_strictly() {
++        assert_eq!(parse("external-dock:off"), Some(None));
++        assert_eq!(parse("external-dock:42"), Some(Some(Request { pid: 42, edge: DockEdge::Bottom, px: 0 })));
++        assert_eq!(parse("external-dock:0,top,48"), Some(Some(Request { pid: 0, edge: DockEdge::Top, px: 48 })));
++        for bad in ["reload", "external-dock:", "external-dock:x", "external-dock:1,left,40", "external-dock:1,top", "external-dock:1,top,9000", "external-dock:1,top,-1", "external-dock:1,top,4,5"] {
++            assert_eq!(parse(bad), None, "{bad}");
++        }
++        assert_eq!(gone("external-dock-gone:7"), Some(7));
++    }
++}
+diff --git a/crates/rf-app/src/dock/gaps.rs b/crates/rf-app/src/dock/gaps.rs
+index fb9832c..9488eb9 100644
+--- a/crates/rf-app/src/dock/gaps.rs
++++ b/crates/rf-app/src/dock/gaps.rs
+@@ -36,7 +36,7 @@ fn step(want: bool, running: bool) -> Option<bool> {
+ 
+ /// The setting was read (at the start, and whenever the settings file is read again): the gaps start or stop with it.
+ pub(super) fn on_settings(cx: &mut App) {
+-    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_gap_menu && !s.desktop_only);
++    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_gap_menu && !s.desktop_only && !super::external::hidden());
+     match step(want, cx.has_global::<Watch>()) {
+         Some(true) => start(cx),
+         Some(false) => stop(cx),
+diff --git a/crates/rf-app/src/dock/host.rs b/crates/rf-app/src/dock/host.rs
+index c0ff4ff..5311153 100644
+--- a/crates/rf-app/src/dock/host.rs
++++ b/crates/rf-app/src/dock/host.rs
+@@ -88,6 +88,8 @@ impl MonId {
+ pub struct Prefs {
+     /// Desktop only (`desktop_only`): the islands stay hidden and nothing of the Dock runs but the desktop cover.
+     pub desktop_only: bool,
++    /// Another taskbar asked for the Dock to stay hidden (`external.rs`).
++    pub external: bool,
+     /// Keep other windows from going under the dock (the application desktop toolbar).
+     pub reserve: bool,
+     /// Backdrop strip behind the Dock while a window is maximised and space is reserved.
+@@ -185,6 +187,7 @@ impl Prefs {
+         rf_win::dock::preview::set_magnify_peak(s.dock_hover().strength().peak());
+         Prefs {
+             desktop_only: s.desktop_only,
++            external: super::external::hidden(),
+             reserve: s.dock_reserve,
+             maximized_backdrop: if s.dock_unified { crate::settings::DockMaximizedBackdrop::Off } else { s.dock_maximized_backdrop },
+             backdrop_always: s.dock_backdrop_always && !s.dock_unified,
+@@ -244,7 +247,7 @@ impl Prefs {
+ 
+     /// Whether the dock keeps windows from going under it: never while it hides itself (it comes up over them).
+     pub fn reserves(&self) -> bool {
+-        self.reserve && !self.autohide && !self.desktop_only
++        self.reserve && !self.autohide && !self.desktop_only && !self.external
+     }
+ 
+     /// The side of an island (as `DockEdge::inward_margin` counts them) on which its own fill starts one pixel further in. A solid
+@@ -298,6 +301,7 @@ fn touch_overlap_px(unit: f32, side_unit: f32) -> i32 {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Changes {
+     pub desktop_only: bool,
++    pub external: bool,
+     pub reserve: bool,
+     /// The weather's source changed: the city or the switch for the PC's position.
+     pub city: bool,
+@@ -333,6 +337,7 @@ pub struct Changes {
+ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
+     Changes {
+         desktop_only: old.desktop_only != new.desktop_only,
++        external: old.external != new.external,
+         reserve: old.reserve != new.reserve || old.position != new.position || old.edge_gap != new.edge_gap,
+         city: old.city != new.city || old.location != new.location,
+         weather_unit: old.fahrenheit != new.fahrenheit,
+@@ -1633,7 +1638,7 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
+     }
+     let Some(host) = cx.try_global::<Host>() else { return };
+     let Some(dock) = host.dock(mon) else { return };
+-    let visible = !host.prefs.desktop_only && !dock.fullscreen && !dock.tucked;
++    let visible = !host.prefs.desktop_only && !host.prefs.external && !dock.fullscreen && !dock.tucked;
+     let for_fullscreen = dock.fullscreen;
+     // (with the info level on in log-filter.txt: which window sent the dock away, issue 6110)
+     if log::log_enabled!(log::Level::Info) {
+@@ -1782,7 +1787,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
+                 // one Dock is a look at rest too: it stands while the dock is up (and while sliding out) and hides with it
+                 rf_win::dock::band_backdrop::wanted_unified(d.fullscreen, d.tucked && !d.sliding)
+             } else {
+-                rf_win::dock::band_backdrop::wanted(host.prefs.reserve, d.fullscreen, tucked, stands, always, hide_maximized)
++                rf_win::dock::band_backdrop::wanted(host.prefs.reserve && !host.prefs.external, d.fullscreen, tucked, stands, always, hide_maximized)
+             };
+             let rest_side = |kind: Kind| {
+                 let g = d.geo?.glass(kind);
+@@ -2031,7 +2036,7 @@ pub(super) fn corner_monitors(cx: &App) -> Vec<rf_win::dock::corners::Want> {
+         .filter(|d| rf_win::dock::corners::wanted(hidden, d.fullscreen))
+         .map(|d| {
+             let mon = host.area_of(d).map_or(d.monitor, |(m, _)| m);
+-            let beside = strip && d.id.is_home() && host.prefs.reserve && !d.tucked && !d.sliding;
++            let beside = strip && d.id.is_home() && host.prefs.reserve && !host.prefs.external && !d.tucked && !d.sliding;
+             rf_win::dock::corners::Want {
+                 mon: d.id.0,
+                 monitor: mon.rect,
+@@ -2478,7 +2483,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
+     }
+     REOPEN_TRIES.store(0, std::sync::atomic::Ordering::Relaxed);
+     log::info!("dock: a dock on {} ({}x{} at {} %)", d.name, d.info.rect.width(), d.info.rect.height(), d.info.dpi * 100 / 96);
+-    let setup = setup_jobs(&dock, &geo, cx.try_global::<Host>().is_some_and(|h| h.prefs.desktop_only));
++    let setup = setup_jobs(&dock, &geo, cx.try_global::<Host>().is_some_and(|h| h.prefs.desktop_only || h.prefs.external));
+     if let Some(h) = host_mut(cx) {
+         h.next_id += 1;
+         h.docks.push(dock);
+@@ -2658,7 +2663,7 @@ fn rehost_left(cx: &mut App) {
+             }
+         } else {
+             let glass = Rc::new(RefCell::new(IslandGlass::new()));
+-            let show = cx.try_global::<Host>().and_then(|h| Some((h.dock(mon)?, h.prefs.desktop_only))).is_some_and(|(d, desktop_only)| stands_on_screen(desktop_only, d.fullscreen, d.tucked));
++            let show = cx.try_global::<Host>().and_then(|h| Some((h.dock(mon)?, h.prefs.desktop_only || h.prefs.external))).is_some_and(|(d, desktop_only)| stands_on_screen(desktop_only, d.fullscreen, d.tucked));
+             let Some(placed) = open_left_window(mon, &geo, glass.clone(), view.clone(), cx) else { continue };
+             let pl = geo.placements.left;
+             glass.borrow_mut().set_shape(pl.glass_in_window());
+@@ -2735,7 +2740,7 @@ const AUTOHIDE_EVERY: Duration = Duration::from_millis(80);
+ /// has been away from them for [`AUTOHIDE_AFTER`]; turned off, every dock comes back up.
+ fn sync_autohide(cx: &mut App) {
+     let Some(host) = cx.try_global::<Host>() else { return };
+-    let want = host.prefs.autohide;
++    let want = host.prefs.autohide && !host.prefs.external;
+     if want == host.autohide_watch.is_some() {
+         return;
+     }
+@@ -2898,8 +2903,9 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
+     // slide's length, so the dock goes at once, as without the slide.
+     let others: Vec<Rect> = if on { monitors::displays().iter().map(|d| d.info.rect).filter(|r| Some(*r) != screen).collect() } else { Vec::new() };
+     let blocked = on && screen.is_some_and(|s| slide_enters_other(edge, s, &wins, &others));
++    let external = host.prefs.external;
+     let Some(dock) = host.dock_mut(mon) else { return };
+-    let (Some(screen), true, false, false, false) = (screen, on, wins.is_empty(), dock.fullscreen, blocked) else {
++    let (Some(screen), true, false, false, false) = (screen, on, wins.is_empty(), dock.fullscreen || external, blocked) else {
+         apply_visibility(mon, cx);
+         return;
+     };
+@@ -3567,9 +3573,17 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
+     if (ch.reserve || ch.autohide) && !ch.size {
+         apply_reserve(cx);
+     }
+-    if ch.autohide {
++    if ch.autohide || ch.external {
+         sync_autohide(cx);
+     }
++    if ch.external {
++        apply_reserve(cx);
++        let docks: Vec<MonId> = cx.try_global::<Host>().map(|h| h.docks.iter().map(|d| d.id).collect()).unwrap_or_default();
++        for mon in docks {
++            apply_visibility(mon, cx);
++        }
++        super::band_backdrop::on_settings(cx);
++    }
+     if ch.opaque {
+         apply_opaque(cx);
+         super::band_backdrop::on_settings(cx);
+@@ -4027,7 +4041,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
+     };
+     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
+     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.
+-    let setup = setup_jobs(host.home(), &geo, host.prefs.desktop_only);
++    let setup = setup_jobs(host.home(), &geo, host.prefs.desktop_only || host.prefs.external);
+     cx.set_global(host);
+     // Sync rustyfiles' chosen app icon off the UI thread (`set_own_app_icon` calls `p.is_file()`).
+     if let Some(wanted) = prefs.app_icon.clone() {
+@@ -4150,6 +4164,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
+     })
+     .detach();
+ 
++    super::external::announce();
+     // messages from the main rustyfiles (and from a second `--dock`): stop, reload
+     if let Some(mut messages) = messages {
+         cx.spawn(async move |cx| {
+@@ -4159,6 +4174,18 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
+                     cx.update(|cx| super::start::on_files_reply(&line, cx));
+                     continue;
+                 }
++                // another taskbar hides the Dock or gives it back (`external.rs`)
++                let ended = super::external::gone(&line).is_some_and(|pid| super::external::current().is_some_and(|r| r.pid == pid));
++                if let Some(want) = if ended { Some(None) } else { super::external::parse(&line) } {
++                    if super::external::set(want) {
++                        cx.update(|cx| {
++                            reload(cx);
++                            // (the other bar's height or edge alone: the Dock's own settings did not change)
++                            crate::shell::live::layout_changed(cx);
++                        });
++                    }
++                    continue;
++                }
+                 match control::parse_command(&line) {
+                     Command::Restart => {
+                         // The guard counts a host that ends within its first 3 s as a crash, even for a restart (`FAST_CRASH_MS`):
+@@ -4568,7 +4595,7 @@ mod tests {
+     }
+ 
+     fn prefs(reserve: bool, city: &str) -> Prefs {
+-        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
++        Prefs { desktop_only: false, external: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
+     }
+ 
+     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
+diff --git a/crates/rf-app/src/dock/mod.rs b/crates/rf-app/src/dock/mod.rs
+index bd9f3e7..55b3f26 100644
+--- a/crates/rf-app/src/dock/mod.rs
++++ b/crates/rf-app/src/dock/mod.rs
+@@ -49,6 +49,7 @@ pub(crate) mod cal_feed;
+ mod cal_view;
+ mod cc_model;
+ pub mod control;
++pub mod external;
+ mod control_centre;
+ mod corners;
+ // the middle island's highlight while an app from the Start panel is dragged over it
+diff --git a/crates/rf-app/src/lib.rs b/crates/rf-app/src/lib.rs
+index 93e41c7..d7a9861 100644
+--- a/crates/rf-app/src/lib.rs
++++ b/crates/rf-app/src/lib.rs
+@@ -1694,6 +1694,13 @@ pub fn main() {
+     if std::env::args().nth(1).as_deref() == Some("--shell-restart") {
+         std::process::exit(shell_restart_cli(std::env::args().skip(2).collect()));
+     }
++    // `rustyfiles --external-dock=<pid>[,<top|bottom>,<px>]` or `=off`: hides the running Dock for another taskbar, or gives it back
++    // (`dock/external.rs`). 0 when a Dock took it.
++    if let Some(spec) = std::env::args().nth(1).as_deref().and_then(|a| a.strip_prefix("--external-dock=")) {
++        let line = format!("{}{spec}", dock::external::PREFIX);
++        let taken = dock::external::parse(&line).is_some() && rf_win::single_instance::send_to(dock::control::APP, &line);
++        std::process::exit(i32::from(!taken));
++    }
+     // a copy of this exe showing the update window while the installed one is replaced
+     if std::env::args().nth(1).as_deref() == Some(update_splash::ARG) {
+         update_splash::run();
+diff --git a/crates/rf-app/src/shell/live.rs b/crates/rf-app/src/shell/live.rs
+index b8de802..e21b0cd 100644
+--- a/crates/rf-app/src/shell/live.rs
++++ b/crates/rf-app/src/shell/live.rs
+@@ -290,10 +290,16 @@ fn sync_work_area(cx: &App) {
+     if current() != Some(ShellMode::Shell) && !holds_edges() {
+         return;
+     }
+-    let home = super::taskbar_hide::current_band().unwrap_or_else(|| band_thickness(cx));
+-    let others = super::taskbar_hide::other_bands();
++    let mut home = super::taskbar_hide::current_band().unwrap_or_else(|| band_thickness(cx));
++    let mut others = super::taskbar_hide::other_bands();
+     let docked = crate::dock::secondary_dock_monitors(cx);
+-    let edge = crate::dock::dock_edge(cx);
++    let mut edge = crate::dock::dock_edge(cx);
++    // another taskbar stands in for the Dock: the room left free is its bar's, on its edge (`dock/external.rs`)
++    if let Some(r) = crate::dock::external::current() {
++        home = Some(r.px);
++        others = docked.iter().map(|n| (n.clone(), r.px)).collect();
++        edge = r.edge;
++    }
+     let spawned = std::thread::Builder::new().name("rf-workarea-sync".into()).spawn(move || {
+         let mut g = WORK.lock().unwrap_or_else(|p| p.into_inner());
+         // (the monitors are looked at with the lock held: a thread that looked before waiting for the one ahead of it had the work
