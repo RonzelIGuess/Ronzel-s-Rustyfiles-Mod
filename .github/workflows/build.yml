@@ -1,0 +1,28 @@
+name: Build modded RustyFiles 1.3.5
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kit
+      - uses: actions/checkout@v4
+        with:
+          repository: gelenmedya/rustyfiles
+          ref: v1.3.5
+          path: rf
+      - run: rustup default stable
+      - run: git apply ../kit/external-dock.patch
+        working-directory: rf
+      - run: cargo test --release --locked -p rf-app --lib external
+        working-directory: rf
+      - run: cargo build --release --locked -p rf-app
+        working-directory: rf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-1.3.5-external-dock
+          path: rf/target/release/rustyfiles.exe
+          if-no-files-found: error
